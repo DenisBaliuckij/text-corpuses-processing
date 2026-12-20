@@ -87,7 +87,7 @@ class _FakeTI:
         return ["data/raw/mr_nllb.txt"]
 
 
-def _render_shared_corpus_prep(no_clean: bool) -> str:
+def _render_shared_corpus_prep(no_clean: bool, train_llm: bool = False) -> str:
     import copy
 
     import full_pipeline_dag
@@ -101,6 +101,7 @@ def _render_shared_corpus_prep(no_clean: bool) -> str:
         "params": {
             "no_clean": no_clean, "lang": "mr", "use_gpu": True,
             "timeout_corpus_prep_minutes": 240, "label_method": "svd", "embed_sample_size": 200,
+            "train_llm": train_llm, "llm_minutes": 25.0,
         },
         "dag_run": {"run_id": "manual__2026-08-31T12:34:56.789+00:00"},
         "ti": _FakeTI(),
@@ -117,6 +118,12 @@ def test_shared_corpus_prep_renders_rm_rf_when_no_clean_false():
 def test_shared_corpus_prep_skips_rm_rf_when_no_clean_true():
     command = _render_shared_corpus_prep(no_clean=True)
     assert "rm -rf" not in command
+
+
+def test_shared_corpus_prep_passes_train_llm_flag_only_when_enabled():
+    assert "--train-llm" not in _render_shared_corpus_prep(no_clean=False)
+    command = _render_shared_corpus_prep(no_clean=False, train_llm=True)
+    assert "--train-llm --llm-minutes 25.0" in command
 
 
 def test_shared_corpus_prep_sanitizes_run_id_for_docker_name():
