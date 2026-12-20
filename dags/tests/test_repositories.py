@@ -83,6 +83,20 @@ def test_pdf_add_urls_uses_single_connection_for_all():
         mock_conn.return_value.commit.assert_called_once()
 
 
+def test_pdf_add_urls_retries_whole_batch_on_deadlock():
+    import pyodbc
+    with patch('repositories.pdf_repository.getConfig', return_value=_CFG), \
+         patch('repositories.pdf_repository.time.sleep'), \
+         patch('repositories.pdf_repository.pyodbc.connect') as mock_conn:
+        mock_cur = mock_conn.return_value.cursor.return_value
+        mock_cur.execute.side_effect = [None, pyodbc.Error('40001', 'deadlock'), None, None]
+        PdfRepository.add_urls(['http://a.com/1.pdf', 'http://b.com/2.pdf'])
+        assert mock_conn.call_count == 2           # one connection per attempt
+        assert mock_cur.execute.call_count == 4    # failed attempt + full replay
+        mock_conn.return_value.commit.assert_called_once()
+        assert mock_conn.return_value.close.call_count == 2
+
+
 def test_pdf_add_urls_empty_list_does_nothing():
     with patch('repositories.pdf_repository.getConfig', return_value=_CFG), \
          patch('repositories.pdf_repository.pyodbc.connect') as mock_conn:
