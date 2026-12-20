@@ -27,6 +27,31 @@ def _exec_write(sql, params=()):
                 raise
 
 
+def _exec_write_many(sql, param_list):
+    # One connection and one transaction for a whole batch (a per-row connection
+    # costs a login + commit per URL). Same deadlock retry as _exec_write: the
+    # deadlock victim's transaction is rolled back, so the retry replays the
+    # whole batch from scratch rather than resuming half-way.
+    for attempt in range(_DEADLOCK_RETRIES):
+        cnxn = None
+        try:
+            cnxn = pyodbc.connect(getConfig()['ConnectionString'])
+            cursor = cnxn.cursor()
+            for params in param_list:
+                cursor.execute(sql, params)
+            cnxn.commit()
+            cursor.close()
+            return
+        except pyodbc.Error as e:
+            if e.args[0] == '40001' and attempt < _DEADLOCK_RETRIES - 1:
+                time.sleep(0.1 * (attempt + 1))
+            else:
+                raise
+        finally:
+            if cnxn is not None:
+                cnxn.close()
+
+
 def _exec_read_one(sql, params=()):
     # Same retry semantics as _exec_write. GetPdfToDownload is itself a
     # write (it atomically claims a row), so it can deadlock too.
@@ -56,8 +81,7 @@ class PdfRepository:
     def add_urls(urls: list) -> None:
         if not urls:
             return
-        for url in urls:
-            _exec_write("execute [dbo].[AddPdfUrl] @url = ?", (url,))
+        _exec_write_many("execute [dbo].[AddPdfUrl] @url = ?", [(url,) for url in urls])
 
     @staticmethod
     def get_next_to_download() -> str | None:
