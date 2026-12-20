@@ -277,7 +277,11 @@ def run_sqlcmd(query: str, timeout: int = 60) -> list[list[str]]:
         '/opt/mssql-tools18/bin/sqlcmd',
         '-S', 'localhost', '-U', 'sa', '-P', MSSQL_PASSWORD, '-C',
         '-h', '-1', '-W', '-s', '|',
-        '-Q', f'SET NOCOUNT ON; {query}',
+        # READ UNCOMMITTED: this is a read-only stats report, so dirty reads are fine, and they stop
+        # the report's scans of PdfDocuments from blocking on row/page locks held by the concurrent
+        # scraper inserts. That lock-wait (not CPU) was pushing the source-breakdown scan past the
+        # 240 s sqlcmd timeout, crashing the run before it wrote the report (see 2026-10-21).
+        '-Q', f'SET NOCOUNT ON; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; {query}',
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     rows = []
@@ -305,13 +309,22 @@ def run_psql(query: str) -> list[list[str]]:
     return rows
 
 
-def get_source_breakdown() -> list[dict]:
+# The source breakdown classifies every PdfDocuments.PDFUrl by 39 LIKE '%...%' patterns over an
+# nvarchar(max) column. The full-table scan itself is cheap (~0.6 s, cf. get_grand_total), but the
+# 39 substring tests per row - run on all ~1.1M "other" rows - cost minutes and grow with the table,
+# so it cannot run on the 15-min report path. Instead it is cached to disk and recomputed by a
+# detached background process; the report always reads the cache and is never held up by the scan.
+SOURCE_BREAKDOWN_CACHE = Path(__file__).resolve().parent / 'source_breakdown_cache.json'
+SOURCE_BREAKDOWN_LOCK = Path('/tmp/ops_report_source_breakdown.lock')
+SOURCE_BREAKDOWN_TTL = 3600          # serve the cached breakdown for up to an hour, then refresh
+SOURCE_BREAKDOWN_QUERY_TIMEOUT = 900  # the recompute scan is slow; give the background job room
+
+
+def _compute_source_breakdown() -> list[dict]:
+    """Run the expensive scan. Only ever called by the background refresh, never on the report path."""
     case_expr = 'CASE ' + ' '.join(
         f"WHEN PDFUrl LIKE '{pattern}' THEN '{name}'" for name, pattern in SOURCE_PATTERNS
     ) + " ELSE 'other' END"
-    # 2026-10-11: the CASE (one LIKE '%...%' per source over nvarchar(max) PDFUrl) is computed
-    # once in a derived table instead of twice (SELECT + GROUP BY); with the medical/science
-    # sources added the old form ran past the 60 s sqlcmd timeout and every report run failed.
     query = f"""
         SELECT Source, COUNT(*) AS Total,
           SUM(CASE WHEN LocationInFileSystem NOT IN ('','NA') THEN 1 ELSE 0 END) AS Downloaded,
@@ -322,12 +335,67 @@ def get_source_breakdown() -> list[dict]:
         GROUP BY Source
         ORDER BY Downloaded DESC;
     """
-    rows = run_sqlcmd(query, timeout=240)
+    rows = run_sqlcmd(query, timeout=SOURCE_BREAKDOWN_QUERY_TIMEOUT)
     return [
         {'source': r[0], 'total': int(r[1]), 'downloaded': int(r[2]),
          'pending': int(r[3]), 'na': int(r[4])}
         for r in rows if len(r) == 5
     ]
+
+
+def _read_source_breakdown_cache():
+    """Returns (data, age_seconds). (None, inf) when there is no usable cache yet."""
+    try:
+        blob = json.loads(SOURCE_BREAKDOWN_CACHE.read_text(encoding='utf-8'))
+        age = datetime.now(timezone.utc).timestamp() - float(blob.get('ts', 0))
+        return blob.get('data'), age
+    except (OSError, ValueError):
+        return None, float('inf')
+
+
+def _write_source_breakdown_cache(data: list[dict]) -> None:
+    tmp = SOURCE_BREAKDOWN_CACHE.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'ts': datetime.now(timezone.utc).timestamp(), 'data': data}),
+                   encoding='utf-8')
+    tmp.replace(SOURCE_BREAKDOWN_CACHE)  # atomic
+
+
+def _spawn_source_breakdown_refresh() -> None:
+    """Launch a detached recompute of the cache, unless one started recently (stale-lock guard)."""
+    try:
+        if SOURCE_BREAKDOWN_LOCK.exists():
+            lock_age = datetime.now(timezone.utc).timestamp() - SOURCE_BREAKDOWN_LOCK.stat().st_mtime
+            if lock_age < SOURCE_BREAKDOWN_QUERY_TIMEOUT:
+                return  # a refresh is presumed still running
+        SOURCE_BREAKDOWN_LOCK.write_text(datetime.now(timezone.utc).isoformat())
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), '--refresh-source-breakdown'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:
+        print(f'WARN could not spawn source-breakdown refresh: {e}')
+
+
+def refresh_source_breakdown_cache() -> None:
+    """Entry point for the detached background process (--refresh-source-breakdown)."""
+    try:
+        data = _compute_source_breakdown()
+        _write_source_breakdown_cache(data)
+        print(f'{datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC: source breakdown cache refreshed '
+              f'({len(data)} sources)')
+    finally:
+        try:
+            SOURCE_BREAKDOWN_LOCK.unlink()
+        except OSError:
+            pass
+
+
+def get_source_breakdown() -> list[dict]:
+    """Near-instant: return the cached breakdown. If it is missing or older than the TTL, kick off a
+    detached background refresh and return whatever is cached now, so the report never blocks."""
+    data, age = _read_source_breakdown_cache()
+    if data is None or age >= SOURCE_BREAKDOWN_TTL:
+        _spawn_source_breakdown_refresh()
+    return data if data is not None else []
 
 
 def get_grand_total() -> dict:
@@ -1431,8 +1499,19 @@ def render(sources, grand_total, dag_runs, ftp_stats, host, containers,
 
 def main():
     generated_at = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')
-    sources = get_source_breakdown()
-    grand_total = get_grand_total()
+    # The two heavy PdfDocuments scans are wrapped so that if either is ever slow enough to hit its
+    # sqlcmd timeout, the report is still written (every 15 min) with the rest of the data, degraded
+    # rather than missing entirely. render() handles an empty breakdown and zeroed totals.
+    try:
+        sources = get_source_breakdown()
+    except Exception as e:
+        print(f'{generated_at} UTC: WARN get_source_breakdown failed, rendering without it: {e}')
+        sources = []
+    try:
+        grand_total = get_grand_total()
+    except Exception as e:
+        print(f'{generated_at} UTC: WARN get_grand_total failed, rendering with zeros: {e}')
+        grand_total = {'total': 0, 'downloaded': 0}
     dag_runs = get_24h_dag_runs()
     paused_states = get_dag_paused_states()
     ftp_stats = get_ftp_stats()
@@ -1462,4 +1541,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if '--refresh-source-breakdown' in sys.argv:
+        refresh_source_breakdown_cache()  # detached background job: recompute the cached breakdown
+    else:
+        main()
